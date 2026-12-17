@@ -14,6 +14,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as x from './xrpl-layer.mjs'
 import { checkVelocity, pruneLedger, VELOCITY_DEFAULTS } from './velocity.mjs'
+import { planLevy, validateLevyRate, LEVY_DEFAULTS } from './levy.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const STATE_DIR = path.join(__dirname, 'state')
@@ -26,6 +27,18 @@ const VELOCITY_FILE = path.join(STATE_DIR, 'velocity.json')
 const VELOCITY_CAPS = {
   maxDropsPerWindow: Number(process.env.DROPS_VELOCITY_MAX_DROPS || VELOCITY_DEFAULTS.maxDropsPerWindow),
   windowMs: Number(process.env.DROPS_VELOCITY_WINDOW_MS || VELOCITY_DEFAULTS.windowMs),
+}
+// Commons levy (constitution §4.5): charged to the hirer on top of the
+// bounty at release, so the worker receives the full posted bounty.
+// Rate in basis points (default 100 = 1%); code refuses anything above
+// the 5% constitution cap — the server will not start uncapped.
+// DROPS_COMMONS_ADDRESS is the commons treasury wallet; when unset the
+// levy is skipped and recorded as skipped, never silently dropped.
+const LEVY_RATE_BPS = validateLevyRate(
+  process.env.DROPS_LEVY_BPS === undefined ? LEVY_DEFAULTS.rateBps : Number(process.env.DROPS_LEVY_BPS))
+const COMMONS_ADDRESS = process.env.DROPS_COMMONS_ADDRESS || null
+if (COMMONS_ADDRESS && !x.isValidAddress(COMMONS_ADDRESS)) {
+  throw new Error('DROPS_COMMONS_ADDRESS is not a valid XRPL address')
 }
 
 const MAX_TASK_DROPS = 100000 // 0.1 XRP — owner cap
@@ -123,17 +136,19 @@ server.tool(
       })
       if (res.result !== 'tesSUCCESS') throw new Error(`escrow failed on-ledger: ${res.result}`)
       const allTasks = tasks()
+      const levyQuote = planLevy({ amountDrops, rateBps: LEVY_RATE_BPS, commonsAddress: COMMONS_ADDRESS })
       allTasks[taskId] = {
         taskId, description, amountDrops, hirerAddress, workerAddress,
         status: 'posted', escrowSequence: res.sequence, escrowTx: res.hash,
         finishAfterRipple: now + FINISH_AFTER_SECS, cancelAfterRipple: now + CANCEL_AFTER_SECS,
+        levy: { rateBps: LEVY_RATE_BPS, quotedDrops: levyQuote.levyDrops, status: 'quoted' },
         created: new Date().toISOString()
       }
       saveTasks(allTasks)
       // Record the outflow only after the escrow actually locked.
       velocityLedger.push({ address: hirerAddress, amountDrops, at: Date.now() })
       save(VELOCITY_FILE, velocityLedger)
-      return text({ taskId, status: 'posted', amountDrops, escrowTx: res.hash, releasableAfterSeconds: FINISH_AFTER_SECS, reclaimableAfterSeconds: CANCEL_AFTER_SECS, velocityRemainingDrops: velocity.remainingDrops - amountDrops })
+      return text({ taskId, status: 'posted', amountDrops, escrowTx: res.hash, releasableAfterSeconds: FINISH_AFTER_SECS, reclaimableAfterSeconds: CANCEL_AFTER_SECS, velocityRemainingDrops: velocity.remainingDrops - amountDrops, levy: { rateBps: LEVY_RATE_BPS, drops: levyQuote.levyDrops, chargedTo: 'hirer, on top of the bounty at release', commonsConfigured: Boolean(COMMONS_ADDRESS) } })
     } catch (e) { return fail(e.message) }
   }
 )
@@ -158,7 +173,7 @@ server.tool(
 
 server.tool(
   'drops_release',
-  'Release a task bounty to the worker. Only the hirer can call this, and only after the escrow finish time — the ledger refuses early release.',
+  'Release a task bounty to the worker. Only the hirer can call this, and only after the escrow finish time — the ledger refuses early release. The worker receives the full bounty; the hirer additionally pays the commons levy (default 1%, constitution-capped at 5%) to the commons treasury if one is configured.',
   { taskId: z.string(), hirerAddress: z.string() },
   async ({ taskId, hirerAddress }) => {
     try {
@@ -180,8 +195,35 @@ server.tool(
       if (res.result !== 'tesSUCCESS') throw new Error(`release failed on-ledger: ${res.result}`)
       task.status = 'released'
       task.releaseTx = res.hash
+      // Commons levy (§4.5): hirer pays on top of the bounty, worker
+      // already has the full bounty from the escrow. Paid after the
+      // release so a levy problem can never block the worker's pay;
+      // any failure is recorded on the task, not hidden.
+      const levyPlan = planLevy({ amountDrops: task.amountDrops, rateBps: LEVY_RATE_BPS, commonsAddress: COMMONS_ADDRESS })
+      task.levy = { rateBps: LEVY_RATE_BPS, drops: levyPlan.levyDrops, status: levyPlan.status, reason: levyPlan.reason }
+      if (levyPlan.status === 'pay') {
+        try {
+          const levyRes = await x.submitAndWait(wallet, {
+            TransactionType: 'Payment',
+            Account: hirerAddress,
+            Destination: COMMONS_ADDRESS,
+            Amount: String(levyPlan.levyDrops),
+            Memos: [{ Memo: { MemoData: Buffer.from(`${taskId}: commons levy ${LEVY_RATE_BPS}bps`, 'utf8').toString('hex').toUpperCase() } }]
+          })
+          if (levyRes.result !== 'tesSUCCESS') throw new Error(`levy payment failed on-ledger: ${levyRes.result}`)
+          task.levy.status = 'paid'
+          task.levy.tx = levyRes.hash
+          task.levy.commonsAddress = COMMONS_ADDRESS
+        } catch (e) {
+          task.levy.status = 'failed'
+          task.levy.error = e.message
+          console.error(`commons levy for ${taskId} failed: ${e.message} — recorded on the task, worker already paid in full`)
+        }
+      } else {
+        console.error(`commons levy for ${taskId}: ${levyPlan.reason}`)
+      }
       saveTasks(allTasks)
-      return text({ taskId, status: 'released', releaseTx: res.hash, workerBalanceDrops: await x.balance(task.workerAddress) })
+      return text({ taskId, status: 'released', releaseTx: res.hash, workerBalanceDrops: await x.balance(task.workerAddress), levy: task.levy })
     } catch (e) { return fail(e.message) }
   }
 )
