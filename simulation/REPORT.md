@@ -110,3 +110,7 @@ above — real behaviour, now recorded as AMEND-1 rather than hidden.
 ```
 cd simulation && node simulate.mjs   # ~4.5 minutes, needs testnet faucet + RPC
 ```
+
+---
+
+**ERRATA (2026-12-17):** The voting tally in this report used earned weights (38–6), the rule in force when the simulation ran. The constitution was amended the same day (SPEC v0.2 §4.3) to **one citizen, one vote**, citizenship earned through verified work. The mechanics proven here are unchanged; the vote-counting rule is superseded. This report is left as-run, unedited, with this note appended.
