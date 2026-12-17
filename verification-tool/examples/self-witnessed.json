@@ -1,0 +1,11 @@
+{
+  "claim": "All six email rules are disabled",
+  "author": "agent-a",
+  "steps": ["toggled each rule off", "saw the toggles read OFF"],
+  "observation": {
+    "what": "Toggles read OFF on screen",
+    "where": "Settings page, same session, no reload",
+    "how_to_reproduce": "Open settings and look"
+  },
+  "witness": "agent-a"
+}
